@@ -1,4 +1,8 @@
-# MySQL üzerinde History satır günlüğü
+# StarDataParadise işlem geçmişi
+
+Native Server'daki transaction bazlı HIST için [kurulum ve kullanım kılavuzuna](HIST_KULLANIM.md) bakın. Aşağıdaki trigger üreticisi, önceki History API'siyle kullanılan tabloya özel günlük içindir.
+
+## Tabloya özel MySQL satır günlüğü
 
 `provision.py` yeni bir InnoDB uygulama tablosu ve o tabloya özel bir InnoDB günlük şeması için SQL üretir. Tablo, tek bir imzalı BIGINT birincil anahtar ve BIGINT, metin veya BLOB sütunlarından oluşur. Çıktıyı MySQL istemcisine uygulayın ve uygulama hesaplarına DML izinlerini üç trigger da başarıyla oluştuktan sonra verin. Üretici mevcut şemaları değiştirmez. Yerel `CREATE` adımları ayrı DDL işlemleridir. Kurulum yarıda kalırsa erişim vermeden önce oluşturulan nesneleri inceleyin.
 

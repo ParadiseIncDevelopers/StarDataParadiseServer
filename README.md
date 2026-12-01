@@ -2,15 +2,15 @@
 
 StarDataParadise Workbench, CLI ve uygulama SDK’larının bağlandığı veritabanı sunucusu. Bu depo, Windows x64 wire v1 motorunu ve MySQL 26.10.0 tabanlı Classic motorunun kaynak yamasını, uyumluluk servislerini ve kabul testlerini içerir.
 
-Güncel ürün sürümü **0.5.2**, kanal **stable** olur. Workbench içinden worker
-başlatılırken embedded Python ortamı MySQL Shell'den yalıtılır. Yerel AI worker supervisor,
-güvenilir kullanıcı/sağlayıcı bağları ve kullanıcı onayıyla Windows oturum
-başlangıcı desteği içerir. Classic taban sürümü
-26.10.0 olarak korunur. AI/Knowledge, kullanıcıya ait OpenAI/Claude anahtarı
-veya içe aktarılmış yerel GGUF modeliyle çalışır; SDK'lar ayrı native SQL
-bağlantısı sunar. [Sürüm bilgisi](release.json) · [AI kurulumu](compatibility/ai/README.md)
-· [Native SQL aktarımı](contracts/sql/native-sql-v1.md).
-HIST/Git ve yeni SQL JOB özellikleri kullanıcı kararıyla sonraki etaba ertelendi.
+**0.6.0** kararlı sürümü, seçilen InnoDB şemalarında transaction bazlı HIST
+günlüğünü açar. Workbench, CLI ve native SQL bağlantısı kullanan SDK'larla
+revizyonları okuyabilir, satır farklarını inceleyebilir ve geri alma planlarını
+önizleyip uygulayabilirsiniz. [Sürüm bilgisi](release.json) · [HIST kurulumu ve kullanımı](compatibility/history/HIST_KULLANIM.md)
+
+Classic taban sürümü 26.10.0'dır. AI/Knowledge, kullanıcıya ait OpenAI/Claude
+anahtarı veya içe aktarılmış yerel GGUF modeliyle çalışır. Yerel worker
+Windows oturum açılışına eklenebilir ve Workbench'ten de başlatılabilir.
+[AI kurulumu](compatibility/ai/README.md) · [Native SQL aktarımı](contracts/sql/native-sql-v1.md)
 
 | Sunucu yolu | İstemci uç noktası | Kılavuz |
 | --- | --- | --- |

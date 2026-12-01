@@ -194,7 +194,9 @@ class Fixture:
                         # this small allowlist explicitly for future tests.
                         for option in options:
                             require(isinstance(option,str) and '=' in option and
-                                    option.split('=',1)[0] in ('--sdp-ai-sql','--sdp-ai-actions','--max-connections') and
+                                    (option.split('=',1)[0] in ('--sdp-ai-sql','--sdp-ai-actions','--max-connections',
+                                        '--sdp-hist-sql','--sdp-hist-schemas','--sdp-hist-local-binlog') or
+                                     option in (f'--log-bin={root.parent / "log"}', '--gtid-mode=ON', '--enforce-gtid-consistency=ON')) and
                                     '\0' not in option and '\n' not in option and '\r' not in option,
                                     'restart option is outside the fixed fixture profile: '+repr(option))
                         ready = False

@@ -12,7 +12,7 @@
 
 namespace sdp::server
 {
-inline constexpr auto product_version = "0.5.2";
+inline constexpr auto product_version = "0.6.0";
 struct Config
 {
     std::filesystem::path source;

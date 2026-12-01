@@ -194,41 +194,84 @@ index 113161a6..bf95b79d 100644
  gen_lex_token_string compiled_token_array[MY_MAX_TOKEN];
  
 diff --git a/sql/handler.cc b/sql/handler.cc
-index 86238f34..d8e96cdb 100644
 --- a/sql/handler.cc
 +++ b/sql/handler.cc
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,8 @@
  */
  
  #include "sql/handler.h"
 +#include "sql/sdp_ai_tool_policy.h"
++#include "sql/sdp_hist.h"
  
  #include <ctype.h>
  #include <errno.h>
-@@ -8220,6 +8221,7 @@ int handler::ha_write_row(uchar *buf) {
+@@ -4989,6 +4991,7 @@
+ */
+ 
+ int handler::ha_delete_all_rows() {
++  if (sdp_hist_reject_bulk(ha_thd(), table, false)) return HA_ERR_WRONG_COMMAND;
+   assert(table_share->tmp_table != NO_TMP_TABLE || m_lock_type == F_WRLCK);
+   mark_trx_read_write();
+ 
+@@ -5002,6 +5005,7 @@
+ */
+ 
+ int handler::ha_truncate(dd::Table *table_def) {
++  if (sdp_hist_reject_bulk(ha_thd(), table, true)) return HA_ERR_INTERNAL_ERROR;
+   assert(table_share->tmp_table != NO_TMP_TABLE || m_lock_type == F_WRLCK);
+   mark_trx_read_write();
+ 
+@@ -8220,6 +8224,8 @@
    DBUG_EXECUTE_IF("inject_error_ha_write_row", return HA_ERR_INTERNAL_ERROR;);
    DBUG_EXECUTE_IF("simulate_storage_engine_out_of_memory",
                    return HA_ERR_SE_OUT_OF_MEMORY;);
-+  if (sdp_ai_tool_policy::write(ha_thd(), table)) return HA_ERR_INTERNAL_ERROR;
++  if (sdp_ai_tool_policy::write(ha_thd(), table) || sdp_hist_validate(ha_thd(), table))
++    return HA_ERR_INTERNAL_ERROR;
    mark_trx_read_write();
  
    DBUG_EXECUTE_IF(
-@@ -8251,6 +8253,7 @@ int handler::ha_update_row(const uchar *old_data, uchar *new_data) {
+@@ -8236,6 +8242,7 @@
+     return error; /* purecov: inspected */
+ 
+   DEBUG_SYNC_C("ha_write_row_end");
++  if (sdp_hist_capture(ha_thd(), table, nullptr, buf)) return HA_ERR_INTERNAL_ERROR;
+   return 0;
+ }
+ 
+@@ -8251,6 +8258,8 @@
    assert(new_data == table->record[0]);
    assert(old_data == table->record[1]);
  
-+  if (sdp_ai_tool_policy::write(ha_thd(), table)) return HA_ERR_INTERNAL_ERROR;
++  if (sdp_ai_tool_policy::write(ha_thd(), table) || sdp_hist_validate(ha_thd(), table))
++    return HA_ERR_INTERNAL_ERROR;
    mark_trx_read_write();
  
    DBUG_EXECUTE_IF(
-@@ -8286,6 +8289,7 @@ int handler::ha_delete_row(const uchar *buf) {
+@@ -8264,6 +8273,7 @@
+   if (unlikely(error)) return error;
+   if (unlikely((error = binlog_log_row(table, old_data, new_data, log_func))))
+     return error;
++  if (sdp_hist_capture(ha_thd(), table, old_data, new_data)) return HA_ERR_INTERNAL_ERROR;
+   return 0;
+ }
+ 
+@@ -8286,6 +8296,8 @@
        my_error(HA_ERR_CRASHED, MYF(ME_ERRORLOG), table_share->table_name.str);
        set_my_errno(HA_ERR_CRASHED); return (HA_ERR_CRASHED););
  
-+  if (sdp_ai_tool_policy::write(ha_thd(), table)) return HA_ERR_INTERNAL_ERROR;
++  if (sdp_ai_tool_policy::write(ha_thd(), table) || sdp_hist_validate(ha_thd(), table))
++    return HA_ERR_INTERNAL_ERROR;
    mark_trx_read_write();
  
    MYSQL_TABLE_IO_WAIT(PSI_TABLE_DELETE_ROW, active_index, error,
+@@ -8294,6 +8306,7 @@
+   if (unlikely(error)) return error;
+   if (unlikely((error = binlog_log_row(table, buf, nullptr, log_func))))
+     return error;
++  if (sdp_hist_capture(ha_thd(), table, buf, nullptr)) return HA_ERR_INTERNAL_ERROR;
+   return 0;
+ }
+ 
 diff --git a/sql/item.cc b/sql/item.cc
 index d2d48d26..41f13729 100644
 --- a/sql/item.cc
@@ -713,18 +756,18 @@ index 7580923c..854b2f94 100644
    bool resolve_type(THD *) override;
    bool propagate_type(THD *thd, const Type_properties &type) override;
 diff --git a/sql/item_strfunc.cc b/sql/item_strfunc.cc
-index 6643bca2..1c266b14 100644
 --- a/sql/item_strfunc.cc
 +++ b/sql/item_strfunc.cc
-@@ -31,6 +31,7 @@
+@@ -31,6 +31,8 @@
  */
  
  #include "sql/item_strfunc.h"
++#include "sql/sdp_hist.h"
 +#include "sql/sdp_ai_invoker.h"
  
  #include <fcntl.h>
  
-@@ -1981,6 +1982,103 @@ void Item_func_trim::print(const THD *thd, String *str,
+@@ -1981,6 +1983,108 @@
    str->append(')');
  }
  
@@ -775,6 +818,7 @@ index 6643bca2..1c266b14 100644
 +  const bool legacy =
 +      current_thd->variables.sdp_compatibility_mode == SDP_COMPATIBILITY_LEGACY;
 +  const bool model_sql = global_system_variables.sdp_model_sql;
++  const bool hist_sql = opt_sdp_hist_sql;
 +  // Advertise command families that passed the release acceptance checks.
 +  constexpr bool sql_short_accepted = true;
 +  constexpr bool ai_sql_accepted = true;
@@ -799,6 +843,9 @@ index 6643bca2..1c266b14 100644
 +      str->append(STRING_WITH_LEN(
 +          "\",\"features\":{\"history\":false,\"decision\":false,\"plsql\":false,"
 +          "\"ml\":false,\"jobs\":false,\"backup\":false,\"admin\":false")) ||
++      str->append(STRING_WITH_LEN(",\"hist_v1\":")) || append_flag(hist_sql) ||
++      str->append(STRING_WITH_LEN(",\"hist_revert_v1\":")) || append_flag(hist_sql) ||
++      str->append(STRING_WITH_LEN(",\"hist_apply_v1\":")) || append_flag(hist_sql) ||
 +      str->append(STRING_WITH_LEN(",\"short_sql_v1\":")) || append_flag(sql_short_accepted) ||
 +      str->append(STRING_WITH_LEN(",\"ai_models_v1\":")) || append_flag(ai_language) ||
 +      str->append(STRING_WITH_LEN(",\"stored_knowledge_v1\":")) || append_flag(ai_language) ||
@@ -814,7 +861,8 @@ index 6643bca2..1c266b14 100644
 +      str->append(STRING_WITH_LEN(",\"ai_sql\":")) || append_flag(ai_language) ||
 +      str->append(STRING_WITH_LEN(",\"ai_action_v1\":")) || append_flag(ai_actions) ||
 +      str->append(STRING_WITH_LEN(",\"ai_role_acl_v1\":")) || append_flag(ai_role_acl) ||
-+      str->append(STRING_WITH_LEN(",\"hist\":false},\"commands\":[")) ||
++      str->append(STRING_WITH_LEN(",\"hist\":")) || append_flag(hist_sql) ||
++      str->append(STRING_WITH_LEN("},\"commands\":[")) ||
 +      (legacy && str->append(STRING_WITH_LEN("\"analyze_shorthand\""))) ||
 +      (legacy && model_sql && str->append(STRING_WITH_LEN(","))) ||
 +      (model_sql && str->append(STRING_WITH_LEN(
@@ -963,10 +1011,9 @@ index d1933de0..b99a0128 100644
          description = description + " (FirstMatch)";
          error |= AddMemberToObject<Json_string>(obj, "semijoin_strategy",
 diff --git a/sql/lex.h b/sql/lex.h
-index eb3986b9..a0a9201c 100644
 --- a/sql/lex.h
 +++ b/sql/lex.h
-@@ -62,6 +62,10 @@ static const SYMBOL symbols[] = {
+@@ -62,6 +62,10 @@
      /*
       Insert new SQL keywords after that commentary (by alphabetical order):
      */
@@ -977,7 +1024,15 @@ index eb3986b9..a0a9201c 100644
      {SYM("&&", AND_AND_SYM)},
      {SYM("<", LT)},
      {SYM("<=", LE)},
-@@ -262,8 +266,10 @@ static const SYMBOL symbols[] = {
+@@ -217,6 +221,7 @@
+     {SYM("DESCRIPTION", DESCRIPTION_SYM)},
+     {SYM("DETERMINISTIC", DETERMINISTIC_SYM)},
+     {SYM("DIAGNOSTICS", DIAGNOSTICS_SYM)},
++    {SYM("DIFF", DIFF_SYM)},
+     {SYM("DIRECTORY", DIRECTORY_SYM)},
+     {SYM("DISABLE", DISABLE_SYM)},
+     {SYM("DISCARD", DISCARD_SYM)},
+@@ -262,8 +267,10 @@
      {SYM("EXPORT", EXPORT_SYM)},
      {SYM("EXPIRE", EXPIRE_SYM)},
      {SYM("EXPLAIN", DESCRIBE)},
@@ -988,7 +1043,18 @@ index eb3986b9..a0a9201c 100644
      {SYM("EXTERNAL", EXTERNAL_SYM)},
      {SYM("EXTERNAL_FORMAT", EXTERNAL_FORMAT_SYM)},
      {SYM("FACTOR", FACTOR_SYM)},
-@@ -392,6 +398,7 @@ static const SYMBOL symbols[] = {
+@@ -325,6 +332,10 @@
+     {SYM("HEADER", HEADER_SYM)},
+     {SYM("HELP", HELP_SYM)},
+     {SYM("HIGH_PRIORITY", HIGH_PRIORITY)},
++    {SYM("REVERT", REVERT_SYM)},
++    {SYM("PREVIEW", PREVIEW_SYM)},
++    {SYM("APPLY", APPLY_SYM)},
++    {SYM("HIST", HIST_SYM)},
+     {SYM("HISTOGRAM", HISTOGRAM_SYM)},
+     {SYM("HISTORY", HISTORY_SYM)},
+     {SYM("HOST", HOST_SYM)},
+@@ -392,6 +403,7 @@
      {SYM("LEAVE", LEAVE_SYM)},
      {SYM("LEAVES", LEAVES)},
      {SYM("LEFT", LEFT)},
@@ -996,7 +1062,7 @@ index eb3986b9..a0a9201c 100644
      {SYM("LESS", LESS_SYM)},
      {SYM("LEVEL", LEVEL_SYM)},
      {SYM("LIBRARY", LIBRARY_SYM)},
-@@ -445,6 +452,31 @@ static const SYMBOL symbols[] = {
+@@ -445,6 +457,31 @@
      {SYM("MIN_ROWS", MIN_ROWS)},
      {SYM("MOD", MOD_SYM)},
      {SYM("MODE", MODE_SYM)},
@@ -1028,7 +1094,7 @@ index eb3986b9..a0a9201c 100644
      {SYM("MODIFIES", MODIFIES_SYM)},
      {SYM("MODIFY", MODIFY_SYM)},
      {SYM("MONTH", MONTH_SYM)},
-@@ -531,6 +563,7 @@ static const SYMBOL symbols[] = {
+@@ -531,6 +568,7 @@
      {SYM("PRECEDES", PRECEDES_SYM)},
      {SYM("PRECEDING", PRECEDING_SYM)},
      {SYM("PRECISION", PRECISION)},
@@ -1036,7 +1102,7 @@ index eb3986b9..a0a9201c 100644
      {SYM("PREPARE", PREPARE_SYM)},
      {SYM("PRESERVE", PRESERVE_SYM)},
      {SYM("PREV", PREV_SYM)},
-@@ -763,6 +796,7 @@ static const SYMBOL symbols[] = {
+@@ -763,6 +801,7 @@
      {SYM("TLS", TLS_SYM)},
      {SYM("TO", TO_SYM)},
      {SYM("TRAILING", TRAILING)},
@@ -1990,23 +2056,25 @@ index 7bb34437..33297d27 100644
    /// @return The histogram command specified, if any.
    Histogram_command get_histogram_command() const {
 diff --git a/sql/sql_call.cc b/sql/sql_call.cc
-index 2b189550..297bb5a3 100644
 --- a/sql/sql_call.cc
 +++ b/sql/sql_call.cc
-@@ -24,6 +24,9 @@
+@@ -24,6 +24,10 @@
  /* Execute CALL statement */
  
  #include "sql/sql_call.h"
 +#include "sql/sdp_ai_capture.h"
 +#include "sql/sdp_worker_rpc.h"
++#include "sql/sdp_hist_rpc.h"
 +#include "sql/sdp_ai_action.h"
  
  #include <assert.h>
  #include <limits.h>
-@@ -113,6 +116,11 @@ bool Sql_cmd_call::check_privileges(THD *thd) {
+@@ -113,6 +117,13 @@
  }
  
  bool Sql_cmd_call::prepare_inner(THD *thd) {
++  Sdp_hist_rpc_guard hist_guard;
++  if (hist_guard.pin(thd, m_sdp_hist_operation)) return true;
 +  if (sdp_ai_action::check_call(thd,proc_name)) return true;
 +  sdp_native::Worker_rpc_guard rpc_guard;
 +  if (rpc_guard.pin(thd,proc_name->m_db.str,proc_name->m_name.str,proc_args,
@@ -2015,7 +2083,7 @@ index 2b189550..297bb5a3 100644
    // All required SPs should be in cache so no need to look into DB.
  
    Query_block *const select = lex->query_block;
-@@ -180,7 +188,21 @@ bool Sql_cmd_call::prepare_inner(THD *thd) {
+@@ -180,7 +191,23 @@
    return false;
  }
  
@@ -2027,6 +2095,8 @@ index 2b189550..297bb5a3 100644
 +}
 +
  bool Sql_cmd_call::execute_inner(THD *thd) {
++  Sdp_hist_rpc_guard hist_guard;
++  if (hist_guard.pin(thd, m_sdp_hist_operation)) return true;
 +  if (sdp_ai_action::check_call(thd,proc_name)) return true;
 +  sdp_native::Worker_rpc_guard rpc_guard;
 +  if (rpc_guard.pin(thd,proc_name->m_db.str,proc_name->m_name.str,proc_args,
@@ -2037,7 +2107,7 @@ index 2b189550..297bb5a3 100644
    // All required SPs should be in cache so no need to look into DB.
  
    sp_head *sp = sp_setup_routine(thd, enum_sp_type::PROCEDURE, proc_name,
-@@ -198,7 +220,14 @@ bool Sql_cmd_call::execute_inner(THD *thd) {
+@@ -198,7 +225,14 @@
    if (thd->in_sub_stmt) {
      const char *where =
          (thd->in_sub_stmt & SUB_STMT_TRIGGER ? "trigger" : "function");
@@ -2053,7 +2123,7 @@ index 2b189550..297bb5a3 100644
    }
  
    if (mysql_event_tracking_stored_program_notify(
-@@ -241,6 +270,8 @@ bool Sql_cmd_call::execute_inner(THD *thd) {
+@@ -241,6 +275,8 @@
      return true;  // Substatement should already have sent error
    }
  
@@ -2063,7 +2133,6 @@ index 2b189550..297bb5a3 100644
  
    return false;
 diff --git a/sql/sql_call.h b/sql/sql_call.h
-index 406763a8..7a1fba27 100644
 --- a/sql/sql_call.h
 +++ b/sql/sql_call.h
 @@ -24,6 +24,7 @@
@@ -2074,10 +2143,12 @@ index 406763a8..7a1fba27 100644
  #include "my_sqlcommand.h"
  #include "sql/sql_cmd_dml.h"  // Sql_cmd_dml
  
-@@ -39,6 +40,13 @@ class Sql_cmd_call final : public Sql_cmd_dml {
+@@ -39,6 +40,15 @@
                          mem_root_deque<Item *> *prog_args_arg)
        : Sql_cmd_dml(), proc_name(proc_name_arg), proc_args(prog_args_arg) {}
  
++  void sdp_enable_hist(const char *operation) { m_sdp_hist_operation = operation; }
++
 +  bool sdp_is_ai() const {return m_sdp_capture;}
 +  const sp_name *sdp_routine_name() const {return proc_name;}
 +  const mem_root_deque<Item *> *sdp_arguments() const {return proc_args;}
@@ -2088,10 +2159,11 @@ index 406763a8..7a1fba27 100644
    enum_sql_command sql_command_code() const override { return SQLCOM_CALL; }
  
    bool is_data_change_stmt() const override { return false; }
-@@ -52,6 +60,9 @@ class Sql_cmd_call final : public Sql_cmd_dml {
+@@ -52,6 +62,10 @@
    bool execute_inner(THD *thd) override;
  
   private:
++  const char *m_sdp_hist_operation{nullptr};
 +  bool m_sdp_capture=false;
 +  bool m_sdp_native_commit=false;
 +  Sdp_ai_local_targets *m_sdp_local_targets{nullptr};
@@ -2099,10 +2171,25 @@ index 406763a8..7a1fba27 100644
    mem_root_deque<Item *> *proc_args;
  };
 diff --git a/sql/sql_class.cc b/sql/sql_class.cc
-index e16215ea..a6441a47 100644
 --- a/sql/sql_class.cc
 +++ b/sql/sql_class.cc
-@@ -2970,9 +2970,19 @@ bool THD::send_result_metadata(const mem_root_deque<Item *> &list, uint flags) {
+@@ -24,6 +24,7 @@
+ */
+ 
+ #include "sql/sql_class.h"
++#include "sql/sdp_hist.h"
+ 
+ #include <assert.h>
+ #include <errno.h>
+@@ -1539,6 +1540,7 @@
+   }
+ 
+   if (!release_resources_done()) release_resources();
++  sdp_hist_clear(this);
+ 
+   clear_next_event_pos();
+ 
+@@ -2970,9 +2972,19 @@
        for (Item *item : VisibleFields(list)) {
          Send_field field;
          item->make_field(&field);
@@ -2519,19 +2606,19 @@ index b8c79f92..d72f0507 100644
    bool finalize_table_conditions(THD *thd);
    /**
 diff --git a/sql/sql_parse.cc b/sql/sql_parse.cc
-index ea63ed11..b42d93a9 100644
 --- a/sql/sql_parse.cc
 +++ b/sql/sql_parse.cc
-@@ -178,6 +178,8 @@
+@@ -178,6 +178,9 @@
  #include "sql/table.h"
  #include "sql/table_cache.h"  // table_cache_manager
  #include "sql/thd_raii.h"
 +#include "sql/statement/ed_connection.h"  // SDP_AI_NATIVE_V1
 +#include "my_rnd.h"
++#include "sql/sdp_hist.h"
  #include "sql/transaction.h"  // trans_rollback_implicit
  #include "sql/transaction_info.h"
  #include "sql_string.h"
-@@ -676,7 +678,7 @@ void init_sql_command_flags() {
+@@ -676,7 +679,7 @@
    sql_command_flags[SQLCOM_SHOW_PROC_CODE] = CF_STATUS_COMMAND;
    sql_command_flags[SQLCOM_SHOW_FUNC_CODE] = CF_STATUS_COMMAND;
    sql_command_flags[SQLCOM_SHOW_CREATE_EVENT] = CF_STATUS_COMMAND;
@@ -2540,7 +2627,7 @@ index ea63ed11..b42d93a9 100644
    sql_command_flags[SQLCOM_SHOW_PROFILES] = CF_STATUS_COMMAND;
    sql_command_flags[SQLCOM_SHOW_PROFILE] = CF_STATUS_COMMAND;
    sql_command_flags[SQLCOM_BINLOG_BASE64_EVENT] =
-@@ -3028,9 +3030,16 @@ bool remove_automatic_sp_privileges(THD *thd, enum_sp_type sp_type,
+@@ -3028,9 +3031,16 @@
    @retval true        Error
  */
  
@@ -2557,7 +2644,7 @@ index ea63ed11..b42d93a9 100644
    /* first Query_block (have special meaning for many of non-SELECTcommands) */
    Query_block *const query_block = lex->query_block;
    /* first table of first Query_block */
-@@ -3331,6 +3340,23 @@ int mysql_execute_command(THD *thd, bool first_level) {
+@@ -3331,6 +3341,23 @@
    assert(thd->get_transaction()->cannot_safely_rollback(
               Transaction_ctx::STMT) == false);
  
@@ -2581,7 +2668,7 @@ index ea63ed11..b42d93a9 100644
    switch (gtid_pre_statement_checks(thd)) {
      case GTID_STATEMENT_EXECUTE:
        break;
-@@ -3352,6 +3378,16 @@ int mysql_execute_command(THD *thd, bool first_level) {
+@@ -3352,6 +3379,17 @@
      not run in it's own transaction it may simply never appear on
      the slave in case the outside transaction rolls back.
    */
@@ -2595,10 +2682,11 @@ index ea63ed11..b42d93a9 100644
 +      "\"message\":\"Finish or explicitly commit/rollback the AI scope before implicit commit or XA control.\"}");
 +    return -1;
 +  }
++  if (sdp_hist_check_statement(thd)) return -1;
    if (stmt_causes_implicit_commit(thd, CF_IMPLICIT_COMMIT_BEGIN)) {
      /*
        Note that this should never happen inside of stored functions
-@@ -4084,6 +4120,33 @@ int mysql_execute_command(THD *thd, bool first_level) {
+@@ -4084,6 +4122,33 @@
      }
      case SQLCOM_REVOKE:
      case SQLCOM_GRANT: {
@@ -2632,7 +2720,7 @@ index ea63ed11..b42d93a9 100644
        /* GRANT ... AS preliminery checks */
        if (lex->grant_as.grant_as_used) {
          if ((first_table || query_block->db)) {
-@@ -4350,8 +4413,11 @@ int mysql_execute_command(THD *thd, bool first_level) {
+@@ -4350,8 +4415,11 @@
        const bool tx_release =
            (lex->tx_release == TVL_YES ||
             (thd->variables.completion_type == 2 && lex->tx_release != TVL_NO));
@@ -2644,7 +2732,7 @@ index ea63ed11..b42d93a9 100644
        /* Begin transaction with the same isolation level. */
        if (tx_chain) {
          if (trans_begin(thd)) goto error;
-@@ -4362,7 +4428,9 @@ int mysql_execute_command(THD *thd, bool first_level) {
+@@ -4362,7 +4430,9 @@
        }
        /* Disconnect the current client connection. */
        if (tx_release) thd->killed = THD::KILL_CONNECTION;
@@ -2655,7 +2743,7 @@ index ea63ed11..b42d93a9 100644
        break;
      }
      case SQLCOM_ROLLBACK: {
-@@ -4375,6 +4443,8 @@ int mysql_execute_command(THD *thd, bool first_level) {
+@@ -4375,6 +4445,8 @@
            (lex->tx_release == TVL_YES ||
             (thd->variables.completion_type == 2 && lex->tx_release != TVL_NO));
        if (trans_rollback(thd)) goto error;
@@ -2898,10 +2986,9 @@ index 37e1077f..6dd7e947 100644
    /**
      Constructor.
 diff --git a/sql/sql_yacc.yy b/sql/sql_yacc.yy
-index ce76add8..ca32737b 100644
 --- a/sql/sql_yacc.yy
 +++ b/sql/sql_yacc.yy
-@@ -516,6 +516,18 @@ bool my_yyoverflow(short **a, YYSTYPE **b, YYLTYPE **c, ulong *yystacksize);
+@@ -516,7 +516,20 @@
  #include "sql/parse_tree_column_attrs.h"
  #include "sql/parse_tree_handler.h"
  #include "sql/parse_tree_items.h"
@@ -2918,14 +3005,40 @@ index ce76add8..ca32737b 100644
 +#include "sql/sdp_expanded.h"
 +#include "sql/sdp_source.h"
  #include "sql/parse_tree_nodes.h"
++#include "sql/sdp_hist_call.h"
  #include "sql/parse_tree_partitions.h"
  
-@@ -546,6 +558,151 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+ void warn_about_deprecated_national(THD *thd)
+@@ -546,6 +559,175 @@
    return collation;
  }
  
 +
 +
++
++// SDP_HIST_NATIVE_V1: native grammar dispatch preserves normal CALL ACLs.
++static Parse_tree_root *sdp_hist_call(THD *thd, const POS &pos, const char *operation,
++                              Item *first, Item *second,
++                              Item *limit) {
++  if (!opt_sdp_hist_sql) {
++    my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0), "--sdp-hist-sql=OFF");
++    return nullptr;
++  }
++  const LEX_CSTRING schema{STRING_WITH_LEN("sdp_hist")};
++  const LEX_CSTRING routine{STRING_WITH_LEN("command")};
++  auto *name= new (thd->mem_root) sp_name(schema,to_lex_string(routine),true);
++  auto *args= new (thd->mem_root) PT_item_list(pos);
++  auto text=[thd,&pos](const char *value,size_t length) -> Item * {
++    return new (thd->mem_root) Item_string(pos,value,length,system_charset_info);
++  };
++  if (!name || !args || args->push_back(text(operation,strlen(operation))) ||
++      args->push_back(first ? first : text("",0)) ||
++      args->push_back(second ? second : text("",0)) ||
++      args->push_back(limit ? limit : new (thd->mem_root) Item_int(static_cast<longlong>(100)))) return nullptr;
++  name->init_qname(thd);
++  auto *call=new(thd->mem_root) PT_call(pos,name,args);
++  return call?new(thd->mem_root) PT_sdp_hist_call(pos,call,args,operation):nullptr;
++}
 +// SDP_AI_NATIVE_V1: native AST dispatch, never a raw SQL gateway parser.
 +static Item *sdp_ai_text(THD *thd, const POS &pos, const char *text,
 +                         size_t length) {
@@ -3072,7 +3185,7 @@ index ce76add8..ca32737b 100644
  // ODR violation here as well, so rename yysymbol_kind_t
  #define yysymbol_kind_t my_sql_parser_symbol_kind_t
  
-@@ -565,7 +722,7 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -565,7 +747,7 @@
    2. We should not introduce new shift/reduce conflicts any more.
  */
  
@@ -3081,10 +3194,11 @@ index ce76add8..ca32737b 100644
  
  /*
     MAINTAINER:
-@@ -621,6 +778,14 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -620,6 +802,14 @@
+ /*
     Tokens from MySQL 5.7, keep in alphabetical order.
  */
- 
++
 +%token<lexer.keyword> SDP_LET_SYM 1400
 +%token<lexer.keyword> SDP_EXPANDED_SYM 1401
 +%token SDP_LOCAL_PREFIX 1402
@@ -3092,17 +3206,21 @@ index ce76add8..ca32737b 100644
 +%token SDP_PIPE 1404
 +%token<lexer.keyword> SDP_EXTEND_SYM 1405
 +%token SDP_FULL_OUTER 1406
-+
+ 
  %token  ABORT_SYM 258                     /* INTERNAL (used in lex) */
  %token  ACCESSIBLE_SYM 259
- %token<lexer.keyword> ACCOUNT_SYM 260
-@@ -1496,6 +1661,34 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -1496,6 +1686,39 @@
  %token<lexer.keyword> APPLIER_VERSION_SYM            1243     /* MYSQL */
  %token<lexer.keyword> APPLIER_WORKER_COUNT_SYM       1244     /* MYSQL */
  %token<lexer.keyword> APPLIER_EVENT_MEMORY_LIMIT_SYM 1245     /* MYSQL */
 +%token<lexer.keyword> MODEL_SYM                     1246     /* StarDataParadise */
 +%token<lexer.keyword> PREDICT_SYM                   1247     /* StarDataParadise */
 +%token<lexer.keyword> TRAIN_SYM                     1248     /* StarDataParadise */
++%token<lexer.keyword> HIST_SYM 1500 /* StarDataParadise HIST */
++%token<lexer.keyword> DIFF_SYM 1501 /* StarDataParadise HIST */
++%token<lexer.keyword> REVERT_SYM 1502 /* StarDataParadise HIST */
++%token<lexer.keyword> PREVIEW_SYM 1503 /* StarDataParadise HIST */
++%token<lexer.keyword> APPLY_SYM 1504 /* StarDataParadise HIST */
 +// SDP_AI_NATIVE_V1
 +%token<lexer.keyword> AI_SYM 1300
 +%token<lexer.keyword> CONVERSATION_SYM 1301
@@ -3131,7 +3249,7 @@ index ce76add8..ca32737b 100644
  
  /*
    NOTE! When adding new non-standard keywords, make sure they are added to the
-@@ -1533,7 +1726,7 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -1533,7 +1756,7 @@
  %left UNION_SYM EXCEPT_SYM
  %left INTERSECT_SYM
  %left CONDITIONLESS_JOIN
@@ -3140,7 +3258,7 @@ index ce76add8..ca32737b 100644
  %left   SET_VAR
  %left   OR_SYM OR2_SYM
  %left   XOR
-@@ -1581,6 +1774,27 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -1581,6 +1804,27 @@
          opt_explain_into
          opt_library_alias
  
@@ -3168,7 +3286,7 @@ index ce76add8..ca32737b 100644
  %type <lex_cstr>
          key_cache_name
          label_ident
-@@ -1608,6 +1822,7 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -1608,6 +1852,7 @@
          lock_option
          udf_type if_exists
          opt_no_write_to_binlog
@@ -3176,16 +3294,21 @@ index ce76add8..ca32737b 100644
          all_or_any opt_distinct
          fulltext_options union_option
          transaction_access_mode_types
-@@ -1639,6 +1854,8 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -1636,8 +1881,13 @@
+ %type <m_yes_no_unk>
+         opt_chain opt_release
+ 
++%type <lexer.lex_str> sdp_hist_function_name
++%type <item> sdp_hist_limit
++
  %type <m_fk_option>
          delete_option
- 
-+%type <lexer.lex_str> sdp_ai_function_name sp_fetch_cursor
 +
++%type <lexer.lex_str> sdp_ai_function_name sp_fetch_cursor
+ 
  %type <ulong_num>
          ulong_num real_ulong_num merge_insert_types
-         ws_num_codepoints func_datetime_precision
-@@ -1715,6 +1932,17 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -1715,6 +1965,17 @@
          opt_filter_string_list filter_string_list
          opt_filter_db_pair_list filter_db_pair_list
  
@@ -3203,17 +3326,18 @@ index ce76add8..ca32737b 100644
  %type <item_list2>
          expr_list udf_expr_list opt_udf_expr_list opt_expr_list select_item_list
          opt_paren_expr_list ident_list_arg ident_list values opt_values row_value
-@@ -2012,6 +2240,9 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -2012,6 +2273,10 @@
          alter_table_stmt
          analyze_table_stmt
          call_stmt
 +        sdp_model_stmt
++        sdp_hist_stmt
 +        sdp_ai_stmt
 +        sdp_ai_fetch_stmt
          check_table_stmt
          create_index_stmt
          create_library_stmt
-@@ -2125,7 +2356,7 @@ CHARSET_INFO *warn_on_deprecated_user_defined_collation(
+@@ -2125,7 +2390,7 @@
  
  %type <join_type> outer_join_type natural_join_type inner_join_type
  
@@ -3222,7 +3346,7 @@ index ce76add8..ca32737b 100644
  
  %type <alter_instance_cmd> alter_instance_action
  
-@@ -2486,6 +2717,7 @@ opt_end_of_input:
+@@ -2486,6 +2751,7 @@
  
  simple_statement_or_begin:
            simple_statement      { *parse_tree= $1; }
@@ -3230,17 +3354,18 @@ index ce76add8..ca32737b 100644
          | begin_stmt
          ;
  
-@@ -2508,6 +2740,9 @@ simple_statement:
+@@ -2508,6 +2774,10 @@
          | analyze_table_stmt
          | binlog_base64_event           { $$= nullptr; }
          | call_stmt
 +        | sdp_ai_stmt
 +        | sdp_action_stmt
 +        | sdp_model_stmt
++        | sdp_hist_stmt
          | change_replication_stmt       { $$= nullptr; }
          | check_table_stmt
          | checksum                      { $$= nullptr; }
-@@ -2553,6 +2788,7 @@ simple_statement:
+@@ -2553,6 +2823,7 @@
          | help                          { $$= nullptr; }
          | import_stmt                   { $$= nullptr; }
          | insert_stmt
@@ -3248,7 +3373,7 @@ index ce76add8..ca32737b 100644
          | install_stmt
          | kill                          { $$= nullptr; }
          | load_stmt
-@@ -2601,6 +2837,7 @@ simple_statement:
+@@ -2601,6 +2872,7 @@
          | show_engines_stmt
          | show_errors_stmt
          | show_events_stmt
@@ -3256,7 +3381,7 @@ index ce76add8..ca32737b 100644
          | show_function_code_stmt
          | show_function_status_stmt
          | show_grants_stmt
-@@ -3844,6 +4081,9 @@ ev_sql_stmt_inner:
+@@ -3844,6 +4116,9 @@
            sp_proc_stmt_statement
          | sp_proc_stmt_return
          | sp_proc_stmt_if
@@ -3266,10 +3391,12 @@ index ce76add8..ca32737b 100644
          | case_stmt_specification
          | sp_labeled_block
          | sp_unlabeled_block
-@@ -3995,6 +4235,413 @@ call_stmt:
+@@ -3993,6 +4268,439 @@
+           {
+             $$= NEW_PTN PT_call(@$, $2, $3);
            }
-         ;
- 
++        ;
++
 +
 +/* SDP_AI_NATIVE_V1. Stored routines enforce actor ACLs and validate values. */
 +/* Native AI action statements; generic GRANT/REVOKE remain in their native
@@ -3635,6 +3762,32 @@ index ce76add8..ca32737b 100644
 +        ;
 +
 +
++sdp_hist_stmt:
++          HIST_SYM STATUS_SYM
++          { $$=sdp_hist_call(YYTHD,@$,"status",nullptr,nullptr,nullptr); if (!$$) MYSQL_YYABORT; }
++        | HIST_SYM LOG_SYM sdp_hist_limit
++          { $$=sdp_hist_call(YYTHD,@$,"log",nullptr,nullptr,$3); if (!$$) MYSQL_YYABORT; }
++        | HIST_SYM SHOW expr
++          { $$=sdp_hist_call(YYTHD,@$,"show", $3,nullptr,nullptr); if (!$$) MYSQL_YYABORT; }
++        | HIST_SYM LAST_SYM
++          { $$=sdp_hist_call(YYTHD,@$,"show",NEW_PTN Item_string(@$,"last",4,system_charset_info),nullptr,nullptr); if (!$$) MYSQL_YYABORT; }
++        | HIST_SYM DIFF_SYM expr TO_SYM expr
++          { $$=sdp_hist_call(YYTHD,@$,"diff", $3, $5,nullptr); if (!$$) MYSQL_YYABORT; }
++        | HIST_SYM REVERT_SYM expr PREVIEW_SYM
++          { $$=sdp_hist_call(YYTHD,@$,"revert_preview", $3,nullptr,nullptr); if (!$$) MYSQL_YYABORT; }
++        | HIST_SYM RESTORE_SYM expr ROW_SYM expr PREVIEW_SYM
++          { $$=sdp_hist_call(YYTHD,@$,"restore_preview", $3, $5,nullptr); if (!$$) MYSQL_YYABORT; }
++        | HIST_SYM APPLY_SYM expr
++          { $$=sdp_hist_call(YYTHD,@$,"apply", $3,nullptr,nullptr); if (!$$) MYSQL_YYABORT; }
++        | HIST_SYM APPLY_SYM expr MESSAGE_SYM expr
++          { $$=sdp_hist_call(YYTHD,@$,"apply", $3, $5,nullptr); if (!$$) MYSQL_YYABORT; }
++        ;
++sdp_hist_limit:
++          %empty { $$= NEW_PTN Item_int(static_cast<longlong>(100)); if (!$$) MYSQL_YYABORT; }
++        | LIMIT expr { $$=$2; }
++        ;
++
++
 +sdp_model_stmt:
 +          CREATE MODEL_SYM USING TEXT_STRING_sys
 +          {
@@ -3675,12 +3828,10 @@ index ce76add8..ca32737b 100644
 +sdp_model_procedure:
 +          TRAIN_SYM   { $$= {STRING_WITH_LEN("train_model")}; }
 +        | PREDICT_SYM { $$= {STRING_WITH_LEN("predict_model")}; }
-+        ;
-+
+         ;
+ 
  opt_paren_expr_list:
-             %empty { $$= nullptr; }
-           | '(' opt_expr_list ')'
-@@ -4905,9 +5552,17 @@ sp_opt_default:
+@@ -4905,9 +5613,17 @@
          ;
  
  sp_proc_stmt:
@@ -3698,10 +3849,12 @@ index ce76add8..ca32737b 100644
          | case_stmt_specification
          | sp_labeled_block
          | sp_unlabeled_block
-@@ -4920,6 +5575,74 @@ sp_proc_stmt:
+@@ -4918,6 +5634,74 @@
+         | sp_proc_stmt_open
+         | sp_proc_stmt_fetch
          | sp_proc_stmt_close
-         ;
- 
++        ;
++
 +/* One-statement conditional uses the same native SP instructions as IF. */
 +sp_proc_stmt_sdp_for:
 +          FOR_SYM ident IN_SYM
@@ -3768,12 +3921,10 @@ index ce76add8..ca32737b 100644
 +            sp->m_parser_data.do_cont_backpatch(sp->instructions());
 +            sdp_map_instructions(sp,@$);
 +          }
-+        ;
-+
+         ;
+ 
  sp_proc_stmt_if:
-           IF
-           { Lex->sphead->m_parser_data.new_cont_backpatch(); }
-@@ -5197,7 +5920,7 @@ sp_proc_stmt_open:
+@@ -5197,7 +5981,7 @@
          ;
  
  sp_proc_stmt_fetch:
@@ -3782,7 +3933,7 @@ index ce76add8..ca32737b 100644
            {
              THD *thd= YYTHD;
              LEX *lex= Lex;
-@@ -5205,9 +5928,9 @@ sp_proc_stmt_fetch:
+@@ -5205,9 +5989,9 @@
              sp_pcontext *pctx= lex->get_sp_current_parsing_ctx();
              uint offset;
  
@@ -3794,7 +3945,7 @@ index ce76add8..ca32737b 100644
                MYSQL_YYABORT;
              }
  
-@@ -5219,6 +5942,18 @@ sp_proc_stmt_fetch:
+@@ -5219,6 +6003,18 @@
            }
            sp_fetch_list
            {}
@@ -3813,7 +3964,7 @@ index ce76add8..ca32737b 100644
          ;
  
  sp_proc_stmt_close:
-@@ -5244,10 +5979,10 @@ sp_proc_stmt_close:
+@@ -5244,10 +6040,10 @@
            }
          ;
  
@@ -3828,7 +3979,7 @@ index ce76add8..ca32737b 100644
          ;
  
  sp_fetch_list:
-@@ -9741,20 +10476,42 @@ mi_repair_type:
+@@ -9741,19 +10537,41 @@
          | USE_FRM      { $$.flags= 0;        $$.sql_flags= TT_USEFRM; }
          ;
  
@@ -3841,12 +3992,13 @@ index ce76add8..ca32737b 100644
  analyze_table_stmt:
 -          ANALYZE_SYM opt_no_write_to_binlog table_or_tables table_list
 -          opt_histogram
-+          analyze_table_head table_list opt_histogram
-           {
+-          {
 -            if ($5.param) {
 -              $$= NEW_PTN PT_analyze_table_stmt(@$, YYMEM_ROOT, $2, $4,
 -                                                $5.command, $5.param->num_buckets,
 -                                                $5.columns, $5.param->data, $5.param->auto_update);
++          analyze_table_head table_list opt_histogram
++          {
 +            if ($3.param) {
 +              $$= NEW_PTN PT_analyze_table_stmt(@$, YYMEM_ROOT, $1, $2,
 +                                                $3.command, $3.param->num_buckets,
@@ -3855,11 +4007,12 @@ index ce76add8..ca32737b 100644
 -              $$= NEW_PTN PT_analyze_table_stmt(@$, YYMEM_ROOT, $2, $4,
 -                                                $5.command, 0,
 -                                                $5.columns, {nullptr, 0}, false);
+-            }
 +              $$= NEW_PTN PT_analyze_table_stmt(@$, YYMEM_ROOT, $1, $2,
 +                                                $3.command, 0,
 +                                                $3.columns, {nullptr, 0}, false);
-             }
-           }
++            }
++          }
 +        | ANALYZE_SYM table_ident
 +          {
 +            if (YYTHD->variables.sdp_compatibility_mode !=
@@ -3876,11 +4029,10 @@ index ce76add8..ca32737b 100644
 +                Sql_cmd_analyze_table::Histogram_command::NONE, 0, nullptr,
 +                {nullptr, 0}, false, true);
 +            if ($$ == nullptr) MYSQL_YYABORT;
-+          }
+           }
          ;
  
- 
-@@ -10136,7 +10893,9 @@ query_expression:
+@@ -10136,7 +10954,9 @@
          ;
  
  query_expression_body:
@@ -3891,10 +4043,12 @@ index ce76add8..ca32737b 100644
            {
              $$ = {$1, false};
            }
-@@ -10181,6 +10940,47 @@ query_expression_parens:
+@@ -10179,6 +10999,47 @@
+           { $$ = $2;
+             if ($$ != nullptr) $$->m_pos = @$;
            }
-         ;
- 
++        ;
++
 +sdp_pipeline:
 +          from_clause
 +          {
@@ -3934,26 +4088,25 @@ index ce76add8..ca32737b 100644
 +sdp_pipeline_join_type:
 +          inner_join_type
 +        | outer_join_type
-+        ;
-+
+         ;
+ 
  query_primary:
-           query_specification
-           {
-@@ -10395,9 +11195,11 @@ select_item_list:
+@@ -10395,9 +11256,11 @@
              if ($$ == nullptr || $$->push_back($1))
                MYSQL_YYABORT;
            }
 -        | '*'
-+        | '*' sdp_star_options
-           {
+-          {
 -            Item *item = NEW_PTN Item_asterisk(@$, nullptr, nullptr);
++        | '*' sdp_star_options
++          {
 +            Item *star = NEW_PTN Item_asterisk(@1, nullptr, nullptr);
 +            Item *item = star == nullptr ? nullptr :
 +                NEW_PTN PTI_sdp_asterisk(@$, star, $2);
              $$ = NEW_PTN PT_select_item_list(@$);
              if ($$ == nullptr || item == nullptr || $$->push_back(item))
                MYSQL_YYABORT;
-@@ -10405,7 +11207,8 @@ select_item_list:
+@@ -10405,13 +11268,72 @@
          ;
  
  select_item:
@@ -3963,10 +4116,10 @@ index ce76add8..ca32737b 100644
          | expr select_alias
            {
              $$= NEW_PTN PTI_expr_with_alias(@$, $1, @1.cpp, to_lex_cstring($2));
-@@ -10413,6 +11216,64 @@ select_item:
+           }
          ;
  
- 
++
 +sdp_star_options:
 +          %empty { $$= nullptr; }
 +        | EXCLUDE_SYM '(' sdp_star_names ')'
@@ -4024,11 +4177,10 @@ index ce76add8..ca32737b 100644
 +          expr AS ident
 +          { $$= NEW_PTN PTI_expr_with_alias(@$, $1, @1.cpp, to_lex_cstring($3)); }
 +        ;
-+
+ 
  select_alias:
            %empty { $$=null_lex_str;}
-         | AS ident { $$=$2; }
-@@ -10702,7 +11563,9 @@ all_or_any:
+@@ -10702,7 +11624,9 @@
          ;
  
  simple_expr:
@@ -4039,7 +4191,7 @@ index ce76add8..ca32737b 100644
          | function_call_keyword
          | function_call_nonkeyword
          | function_call_generic
-@@ -10858,7 +11721,8 @@ opt_array_cast:
+@@ -10858,7 +11782,8 @@
    There is no potential for conflicts
  */
  function_call_keyword:
@@ -4049,10 +4201,12 @@ index ce76add8..ca32737b 100644
            {
              $$= NEW_PTN Item_func_char(@$, $3);
            }
-@@ -11389,12 +12253,48 @@ function_call_generic:
+@@ -11389,11 +12314,57 @@
            {
              $$= NEW_PTN PTI_function_call_generic_ident_sys(@$, $1, $3);
            }
++        | sdp_hist_function_name '(' opt_udf_expr_list ')'
++          { $$= NEW_PTN PTI_function_call_generic_ident_sys(@$, $1, $3); }
 +        | sdp_ai_function_name '(' opt_udf_expr_list ')'
 +          { $$= NEW_PTN PTI_function_call_generic_ident_sys(@$, $1, $3); }
          | ident '.' ident '(' opt_expr_list ')'
@@ -4060,7 +4214,15 @@ index ce76add8..ca32737b 100644
              $$= NEW_PTN PTI_function_call_generic_2d(@$, $1, $3, $5);
            }
          ;
- 
++
++sdp_hist_function_name:
++          HIST_SYM { $$= {const_cast<char *>("hist"),4}; }
++        | DIFF_SYM { $$= {const_cast<char *>("diff"),4}; }
++        | REVERT_SYM { $$= {const_cast<char *>("revert"),6}; }
++        | PREVIEW_SYM { $$= {const_cast<char *>("preview"),7}; }
++        | APPLY_SYM { $$= {const_cast<char *>("apply"),5}; }
++        ;
++
 +sdp_ai_function_name:
 +          AI_SYM { $$= {const_cast<char *>("ai"),2}; }
 +        | METADATA_SYM { $$= {const_cast<char *>("metadata"),8}; }
@@ -4094,11 +4256,10 @@ index ce76add8..ca32737b 100644
 +        | FINISH_SYM { $$= {const_cast<char *>("finish"),6}; }
 +        ;
 +
-+
+ 
  fulltext_options:
            opt_natural_language_mode opt_query_expansion
-           { $$= $1 | $2; }
-@@ -12362,7 +13262,11 @@ esc_table_reference:
+@@ -12362,7 +13333,11 @@
    there is no join condition to wait for, so we can reduce immediately.
  */
  joined_table:
@@ -4111,7 +4272,7 @@ index ce76add8..ca32737b 100644
            {
              $$= NEW_PTN PT_joined_table_on(@$, $1, @2, $2, $3, $5);
            }
-@@ -12491,6 +13395,12 @@ single_table:
+@@ -12491,6 +13466,12 @@
            {
              $$= NEW_PTN PT_table_factor_table_ident(@$, $1, $2, $3, $4, $5);
            }
@@ -4124,7 +4285,7 @@ index ce76add8..ca32737b 100644
          ;
  
  joined_table_parens:
-@@ -13751,6 +14661,25 @@ insert_stmt:
+@@ -13751,6 +14732,25 @@
                                    NULL_CSTR, nullptr,
                                    $8.column_list, $8.value_list);
            }
@@ -4150,7 +4311,7 @@ index ce76add8..ca32737b 100644
          ;
  
  replace_stmt:
-@@ -14111,6 +15040,12 @@ delete_stmt:
+@@ -14111,6 +15111,12 @@
            {
              $$= NEW_PTN PT_delete(@$, $1, $2, $3, $5, $7, $8);
            }
@@ -4163,7 +4324,7 @@ index ce76add8..ca32737b 100644
          ;
  
  opt_wild:
-@@ -14502,6 +15437,15 @@ show_function_status_stmt:
+@@ -14502,6 +15508,15 @@
            }
          ;
  
@@ -4179,7 +4340,7 @@ index ce76add8..ca32737b 100644
  show_procedure_code_stmt:
            SHOW PROCEDURE_SYM CODE_SYM sp_name
            {
-@@ -14605,7 +15549,56 @@ opt_wild_or_where:
+@@ -14605,7 +15620,56 @@
  describe_stmt:
            describe_command table_ident opt_describe_column
            {
@@ -4237,7 +4398,7 @@ index ce76add8..ca32737b 100644
            }
          ;
  
-@@ -16058,6 +17051,7 @@ ident_keywords_ambiguous_2_labels:
+@@ -16058,6 +17122,7 @@
          | LANGUAGE_SYM
          | NO_SYM
          | PRECEDES_SYM
@@ -4245,11 +4406,12 @@ index ce76add8..ca32737b 100644
          | PREPARE_SYM
          | REPAIR
          | RESET_SYM
-@@ -16067,10 +17061,16 @@ ident_keywords_ambiguous_2_labels:
+@@ -16067,10 +17132,17 @@
          | SLAVE
          | START_SYM
          | STOP_SYM
 +        | TRAIN_SYM
++        | HIST_SYM
          | TRUNCATE_SYM
          | UNICODE_SYM
          | UNINSTALL_SYM
@@ -4262,7 +4424,7 @@ index ce76add8..ca32737b 100644
          ;
  
  /*
-@@ -16110,7 +17110,10 @@ ident_keywords_ambiguous_3_roles:
+@@ -16110,7 +17182,14 @@
    identifiers everywhere without introducing grammar conflicts:
  */
  ident_keywords_unambiguous:
@@ -4270,11 +4432,15 @@ index ce76add8..ca32737b 100644
 +          SDP_EXTEND_SYM
 +        | SDP_LET_SYM
 +        | SDP_EXPANDED_SYM
++        | DIFF_SYM
++        | REVERT_SYM
++        | PREVIEW_SYM
++        | APPLY_SYM
 +        | ABSENT_SYM
          | ACTION
          | ACCOUNT_SYM
          | ACTIVE_SYM
-@@ -16229,7 +17232,6 @@ ident_keywords_unambiguous:
+@@ -16229,7 +17308,6 @@
          | FILE_PATTERN_SYM
          | FILE_PREFIX_SYM
          | FILTER_SYM
@@ -4282,7 +4448,7 @@ index ce76add8..ca32737b 100644
          | FIRST_SYM
          | FIXED_SYM
          | FOLLOWING_SYM
-@@ -16311,6 +17313,30 @@ ident_keywords_unambiguous:
+@@ -16311,6 +17389,30 @@
          | MINUTE_SYM
          | MIN_ROWS
          | MODE_SYM
@@ -4313,7 +4479,7 @@ index ce76add8..ca32737b 100644
          | MODIFY_SYM
          | MONTH_SYM
          | MULTILINESTRING_SYM
-@@ -17223,7 +18249,7 @@ revoke:
+@@ -17223,7 +18325,7 @@
              auto *tmp= NEW_PTN PT_revoke_roles(@$, $3, $5);
              MAKE_CMD(tmp);
            }
@@ -4322,7 +4488,7 @@ index ce76add8..ca32737b 100644
            {
              LEX *lex= Lex;
              lex->grant_if_exists = $2;
-@@ -17247,7 +18273,7 @@ revoke:
+@@ -17247,7 +18349,7 @@
              Lex->all_privileges= 1;
              Lex->grant= GLOBAL_ACLS;
            }
@@ -4331,7 +4497,7 @@ index ce76add8..ca32737b 100644
            {
              LEX *lex= Lex;
              lex->sql_command= (lex->grant == (GLOBAL_ACLS & ~GRANT_ACL)) ?
-@@ -17290,7 +18316,7 @@ grant:
+@@ -17290,7 +18392,7 @@
              auto *tmp= NEW_PTN PT_grant_roles(@$, $2, $4, $5);
              MAKE_CMD(tmp);
            }
@@ -4340,7 +4506,7 @@ index ce76add8..ca32737b 100644
            grant_options opt_grant_as
            {
              LEX *lex= Lex;
-@@ -17312,7 +18338,7 @@ grant:
+@@ -17312,7 +18414,7 @@
              Lex->all_privileges= 1;
              Lex->grant= GLOBAL_ACLS;
            }
@@ -4349,7 +4515,7 @@ index ce76add8..ca32737b 100644
            {
              LEX *lex= Lex;
              lex->sql_command= SQLCOM_GRANT;
-@@ -17398,6 +18424,12 @@ role_or_privilege:
+@@ -17398,6 +18500,12 @@
            { $$= NEW_PTN PT_static_privilege(@$, @1, DROP_ACL); }
          | EXECUTE_SYM
            { $$= NEW_PTN PT_static_privilege(@$, @1, EXECUTE_ACL); }
@@ -4362,7 +4528,7 @@ index ce76add8..ca32737b 100644
          | RELOAD
            { $$= NEW_PTN PT_static_privilege(@$, @1, RELOAD_ACL); }
          | SHUTDOWN
-@@ -17570,6 +18602,20 @@ grant_ident:
+@@ -17570,6 +18678,20 @@
              if (lex->grant == GLOBAL_ACLS)
                lex->grant =  TABLE_OP_ACLS;
            }
@@ -4383,7 +4549,7 @@ index ce76add8..ca32737b 100644
          ;
  
  user_list:
-@@ -18812,8 +19858,77 @@ routine_string:
+@@ -18812,8 +19934,77 @@
            TEXT_STRING_literal
          | DOLLAR_QUOTED_STRING_SYM
  
@@ -4534,10 +4700,9 @@ index cf20bfd0..b1fce419 100644
  bool Protocol_local::connection_alive() const { return false; }
  
 diff --git a/sql/sys_vars.cc b/sql/sys_vars.cc
-index 2e475e7e..3299c281 100644
 --- a/sql/sys_vars.cc
 +++ b/sql/sys_vars.cc
-@@ -1982,6 +1982,43 @@ static Sys_var_struct<CHARSET_INFO, Get_csname> Sys_character_set_filesystem(
+@@ -1982,6 +1982,62 @@
      DEFAULT(&character_set_filesystem), NO_MUTEX_GUARD, NOT_IN_BINLOG,
      ON_CHECK(check_cs_filesystem), ON_UPDATE(fix_thd_charset));
  
@@ -4576,6 +4741,25 @@ index 2e475e7e..3299c281 100644
 +static Sys_var_bool Sys_sdp_ai_sql(
 +    "sdp_ai_sql", "Enables installed StarDataParadise AI catalog SQL",
 +    READ_ONLY NON_PERSIST GLOBAL_VAR(global_system_variables.sdp_ai_sql),
++    CMD_LINE(OPT_ARG), DEFAULT(false));
++
++bool opt_sdp_hist_sql = false;
++bool opt_sdp_hist_local_binlog = false;
++char *opt_sdp_hist_schemas = nullptr;
++
++static Sys_var_bool Sys_sdp_hist_sql(
++    "sdp_hist_sql", "Enables native transaction-wide InnoDB HIST DML capture",
++    READ_ONLY NON_PERSIST GLOBAL_VAR(opt_sdp_hist_sql),
++    CMD_LINE(OPT_ARG), DEFAULT(false));
++
++static Sys_var_charptr Sys_sdp_hist_schemas(
++    "sdp_hist_schemas", "Comma-separated application schemas selected for native HIST capture",
++    READ_ONLY NON_PERSIST GLOBAL_VAR(opt_sdp_hist_schemas),
++    CMD_LINE(REQUIRED_ARG), IN_FS_CHARSET, DEFAULT(""));
++
++static Sys_var_bool Sys_sdp_hist_local_binlog(
++    "sdp_hist_local_binlog", "Allow HIST capture with local ROW binary logging, no appliers",
++    READ_ONLY NON_PERSIST GLOBAL_VAR(opt_sdp_hist_local_binlog),
 +    CMD_LINE(OPT_ARG), DEFAULT(false));
 +
  static const char *completion_type_names[] = {"NO_CHAIN", "CHAIN", "RELEASE",
@@ -10336,3 +10520,716 @@ new file mode 100644
 +};
 +}
 +#endif
+diff --git a/sql/CMakeLists.txt b/sql/CMakeLists.txt
+--- a/sql/CMakeLists.txt
++++ b/sql/CMakeLists.txt
+@@ -594,6 +594,7 @@
+   sql_masking_policy.cc
+   sql_optimizer.cc
+   sql_parse.cc
++  sdp_hist.cc
+   sql_partition.cc
+   sql_partition_admin.cc
+   sql_planner.cc
+diff --git a/sql/sdp_hist.cc b/sql/sdp_hist.cc
+new file mode 100644
+--- /dev/null
++++ b/sql/sdp_hist.cc
+@@ -0,0 +1,384 @@
++// StarDataParadise HIST native transaction capture. GPL-2.0-only.
++#include "sql/sdp_hist.h"
++#include <algorithm>
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++#include "my_base.h"
++#include "my_sys.h"
++#include "mysqld_error.h"
++#include "sql/auth/sql_security_ctx.h"
++#include "sql/dd/cache/dictionary_client.h"
++#include "sql/dd/types/table.h"
++#include "sql/dd/types/foreign_key.h"
++#include "sql/field.h"
++#include "sql/handler.h"
++#include "sql/binlog.h"
++#include "sql/query_options.h"
++#include "sql/mysqld.h"
++#include "sql/sql_base.h"
++#include "sql/sql_class.h"
++#include "sql/sql_lex.h"
++#include "sql/sdp_routine_guard.h"
++#include "sql/statement/ed_connection.h"
++#include "sql/system_variables.h"
++#include "sql/table.h"
++#include "sql/transaction.h"
++#include "sql/transaction_info.h"
++#include "sql/xa.h"
++#include "sql_string.h"
++
++namespace {
++struct Context {
++  std::vector<std::string> changes;
++  std::vector<std::pair<std::string, size_t>> savepoints;
++  size_t statement_start{0}, bytes{0};
++  bool internal{false};
++};
++// Execute the no-result journal fragment as an independent routine frame.
++// Statement_runnable otherwise attaches its parsed CALL to the surrounding
++// procedure and incorrectly requires CLIENT_MULTI_RESULTS from Protocol_local.
++class Routine_context_guard {
++  THD *m_thd;
++  sp_rcontext *m_saved;
++ public:
++  explicit Routine_context_guard(THD *thd)
++      : m_thd(thd), m_saved(thd->sp_runtime_ctx) { thd->sp_runtime_ctx = nullptr; }
++  ~Routine_context_guard() { m_thd->sp_runtime_ctx = m_saved; }
++};
++std::mutex contexts_mutex;
++std::unordered_map<THD *, std::unique_ptr<Context>> contexts;
++Context *context(THD *thd, bool create = false) {
++  std::lock_guard<std::mutex> guard(contexts_mutex);
++  auto it = contexts.find(thd);
++  if (it != contexts.end()) return it->second.get();
++  if (!create) return nullptr;
++  return (contexts[thd] = std::make_unique<Context>()).get();
++}
++bool failure(THD *thd, const char *message) {
++  const unsigned long public_code = std::strtoul(message, nullptr, 10);
++  const unsigned int classic_code = public_code >= 620000 && public_code < 621000
++      ? static_cast<unsigned int>(62000 + public_code - 620000) : 62001;
++  my_printf_error(classic_code, "%s", MYF(0), message);
++  return true;
++}
++bool application_schema(const char *name) {
++  std::string db(name ? name : "");
++  return db != "mysql" && db != "sys" && db != "information_schema" &&
++         db != "performance_schema" && db.compare(0, 4, "sdp_") != 0;
++}
++std::string principal(const Security_context &security) {
++  std::string out;
++  const auto component = [&out](LEX_CSTRING value) {
++    for (size_t i = 0; i < value.length; ++i) {
++      if (value.str[i] == '@' || value.str[i] == '\\') out += '\\';
++      out += value.str[i];
++    }
++  };
++  component(security.priv_user()); out += '@'; component(security.priv_host());
++  return out;
++}
++bool selected_schema(const char *schema) {
++  const char *list = opt_sdp_hist_schemas;
++  if (!schema || !list || !application_schema(schema)) return false;
++  std::string_view remaining(list), name(schema);
++  while (!remaining.empty()) {
++    const auto separator = remaining.find(',');
++    if (remaining.substr(0, separator) == name) return true;
++    if (separator == std::string_view::npos) break;
++    remaining.remove_prefix(separator + 1);
++  }
++  return false;
++}
++bool tracked(THD *thd, TABLE *table) {
++  if (!opt_sdp_hist_sql || !table ||
++      table->s->tmp_table != NO_TMP_TABLE || thd->is_attachable_ro_transaction_active() ||
++      thd->is_attachable_rw_transaction_active()) return false;
++  Context *ctx = context(thd);
++  if (ctx && ctx->internal) return false;
++  return selected_schema(table->s->db.str);
++}
++std::string quote(const char *text, size_t length) {
++  std::string out{"\""};
++  static const char digits[] = "0123456789abcdef";
++  for (size_t i = 0; i < length; ++i) {
++    unsigned char c = static_cast<unsigned char>(text[i]);
++    if (c == '"' || c == '\\') { out += '\\'; out += c; }
++    else if (c < 32) { out += "\\u00"; out += digits[c >> 4]; out += digits[c & 15]; }
++    else out += c;
++  }
++  return out + '"';
++}
++std::string quote(const std::string &value) { return quote(value.data(), value.size()); }
++std::string hex(const char *data, size_t length) {
++  static const char digits[] = "0123456789abcdef";
++  std::string out; out.reserve(length * 2);
++  for (size_t i = 0; i < length; ++i) {
++    unsigned char c = static_cast<unsigned char>(data[i]);
++    out += digits[c >> 4]; out += digits[c & 15];
++  }
++  return out;
++}
++std::string image(TABLE *table, const unsigned char *record) {
++  if (!record) return "null";
++  const ptrdiff_t offset = record - table->record[0];
++  std::string out{"{"};
++  for (uint i = 0; i < table->s->fields; ++i) {
++    Field *field = table->field[i];
++    if (i) out += ',';
++    out += quote(field->field_name, strlen(field->field_name)); out += ':';
++    field->move_field_offset(offset);
++    if (field->is_null()) out += "null";
++    else {
++      String buffer, converted;
++      String *value = field->val_str(&buffer);
++      uint errors = 0;
++      if (!value) out += "null";
++      else {
++        const bool copy_error=converted.copy(value->ptr(), value->length(), field->charset(),
++                                             &my_charset_utf8mb4_bin, &errors);
++        int utf8_error=0;
++        const char *utf8=converted.length()?converted.ptr():"";
++        const size_t utf8_length=my_charset_utf8mb4_bin.cset->well_formed_len(
++            &my_charset_utf8mb4_bin,utf8,utf8+converted.length(),
++            converted.length(),&utf8_error);
++        // Binary -> UTF-8 copy may preserve arbitrary bytes rather than
++        // transcode them. The raw hex is authoritative; display invalid text
++        // as ASCII hex so the enclosing journal JSON always stays valid UTF-8.
++        const std::string display=copy_error||errors||utf8_error||utf8_length!=converted.length()
++            ? "0x"+hex(value->ptr(),value->length())
++            : std::string(utf8,converted.length());
++        out += "{\"type\":" + std::to_string(field->type()) + ",\"charset\":" +
++               quote(field->charset()->csname, strlen(field->charset()->csname)) +
++               ",\"hex\":" + quote(hex(value->ptr(), value->length())) +
++               ",\"value\":" + quote(display) + '}';
++      }
++    }
++    field->move_field_offset(-offset);
++  }
++  return out + '}';
++}
++}
++
++bool sdp_hist_validate(THD *thd, TABLE *table) {
++  if (!tracked(thd, table)) {
++    if (!opt_sdp_hist_sql || !opt_sdp_hist_schemas || !*opt_sdp_hist_schemas || !table ||
++        !table->s->foreign_key_parents || table->s->tmp_table != NO_TMP_TABLE)
++      return false;
++    // InnoDB cascades do not reenter this handler. A write in an unselected
++    // parent schema must not mutate tracked children without a revision.
++    const dd::cache::Dictionary_client::Auto_releaser release(thd->dd_client());
++    const dd::Table *definition = nullptr;
++    if (thd->dd_client()->acquire(table->s->db.str, table->s->table_name.str,
++                                  &definition) || !definition)
++      return thd->is_error() || failure(thd, "620004: HIST cannot check foreign key parent identity");
++    for (const auto *foreign_key : definition->foreign_key_parents())
++      if (selected_schema(foreign_key->child_schema_name().c_str()))
++        return failure(thd, "620011: HIST foreign-key capture requires engine cascade acceptance");
++    return false;
++  }
++  if (thd->slave_thread ||
++      (mysql_bin_log.is_open() && (thd->variables.option_bits & OPTION_BIN_LOG) &&
++       (!opt_sdp_hist_local_binlog || !thd->is_current_stmt_binlog_format_row())))
++    return failure(thd, "620014: HIST binlog/replication transaction capture requires separate acceptance");
++  if (strcmp(table->file->table_type(), "InnoDB") || table->s->primary_key == MAX_KEY)
++    return failure(thd, "620001: HIST requires InnoDB and an explicit primary key");
++  if (thd->get_transaction()->xid_state()->check_has_uncommitted_xa())
++    return failure(thd, "620002: HIST XA capture is not enabled");
++  if (table->s->foreign_keys || table->s->foreign_key_parents)
++    return failure(thd, "620011: HIST foreign-key capture requires engine cascade acceptance");
++  for (uint i = 0; i < table->s->fields; ++i) {
++    if (table->field[i]->type() == MYSQL_TYPE_TIMESTAMP ||
++        table->field[i]->type() == MYSQL_TYPE_TIMESTAMP2)
++      return failure(thd, "620049: HIST TIMESTAMP capture requires a canonical UTC image codec");
++    if (table->field[i]->is_gcol())
++      return failure(thd, "620003: HIST generated-column capture is not enabled");
++  }
++  return false;
++}
++
++void sdp_hist_prepare_read(THD *thd, TABLE *table) {
++  if (!tracked(thd, table)) return;
++  bitmap_set_all(table->read_set);
++  table->no_keyread = true;
++  table->file->column_bitmaps_signal();
++}
++
++bool sdp_hist_reject_bulk(THD *thd, TABLE *table, bool truncate) {
++  if (!tracked(thd, table)) return false;
++  if (truncate) failure(thd, "620012: HIST TRUNCATE has no row write set; use DELETE");
++  return true;
++}
++
++bool sdp_hist_check_statement(THD *thd) {
++  if (!opt_sdp_hist_sql) return false;
++  Context *ctx = context(thd); if (ctx && ctx->internal) return false;
++  switch (thd->lex->sql_command) {
++    case SQLCOM_ALTER_TABLE: case SQLCOM_DROP_TABLE: case SQLCOM_RENAME_TABLE:
++    case SQLCOM_TRUNCATE: case SQLCOM_DROP_DB: case SQLCOM_ALTER_DB:
++      if ((thd->lex->sql_command == SQLCOM_DROP_DB || thd->lex->sql_command == SQLCOM_ALTER_DB) &&
++          selected_schema(thd->lex->name.str))
++        return failure(thd, "620013: HIST schema-changing commands await catalog revision support");
++      for (Table_ref *table = thd->lex->query_tables; table; table = table->next_global)
++        if (selected_schema(table->db ? table->db : thd->db().str))
++          return failure(thd, "620013: HIST schema-changing commands await catalog revision support");
++      return false;
++    default: return false;
++  }
++}
++
++bool sdp_hist_capture(THD *thd, TABLE *table, const unsigned char *before,
++                      const unsigned char *after) {
++  if (!tracked(thd, table)) return false;
++  Context *ctx = context(thd, true);
++  const dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
++  const dd::Table *definition = nullptr;
++  if (thd->dd_client()->acquire(table->s->db.str, table->s->table_name.str, &definition) || !definition)
++    return failure(thd, "620004: HIST cannot acquire stable dictionary object identity");
++  std::string key_columns{"["}, schema{"["};
++  const KEY &key = table->key_info[table->s->primary_key];
++  for (uint i = 0; i < key.user_defined_key_parts; ++i) {
++    if (i) key_columns += ',';
++    key_columns += quote(key.key_part[i].field->field_name, strlen(key.key_part[i].field->field_name));
++  }
++  key_columns += ']';
++  for (uint i = 0; i < table->s->fields; ++i) {
++    Field *field = table->field[i];
++    // CHAR/VARCHAR sql_type writes directly into the supplied buffer, while
++    // ENUM/SET may grow it through String::append. Supply the same writable
++    // buffer contract as native SHOW rather than a null default String.
++    char type_buffer[512]{};
++    String type(type_buffer,sizeof(type_buffer),system_charset_info);
++    type.length(0);
++    field->sql_type(type);
++    if (i) schema += ',';
++    schema += "[" + quote(field->field_name, strlen(field->field_name)) + ',' +
++              quote(type.ptr(), type.length()) + ',' + std::to_string(field->all_flags()) + ',' +
++              std::to_string(field->charset()->number) + ']';
++  }
++  schema += ']';
++  std::string change = "{\"schema\":" + quote(table->s->db.str, table->s->db.length) +
++      ",\"table\":" + quote(table->s->table_name.str, table->s->table_name.length) +
++      ",\"object_id\":" + quote(std::to_string(definition->id())) +
++      ",\"engine_id\":" + quote(std::to_string(definition->se_private_id())) +
++      ",\"effective_actor\":" + quote(principal(*thd->security_context())) +
++      ",\"definition\":" + schema + ",\"key_columns\":" + key_columns +
++      ",\"operation\":" + quote(!before ? "insert" : !after ? "delete" : "update") +
++      ",\"before\":" + image(table, before) + ",\"after\":" + image(table, after) + '}';
++  if (ctx->bytes + change.size() > 8 * 1024 * 1024)
++    return failure(thd, "620005: HIST transaction write set exceeds the 8 MiB capture limit");
++  ctx->bytes += change.size(); ctx->changes.push_back(std::move(change));
++  return false;
++}
++
++bool sdp_hist_publish(THD *thd, bool merge_statement) {
++  if (!opt_sdp_hist_sql) return false;
++  Context *ctx = context(thd);
++  if (!ctx || ctx->internal || ctx->changes.empty()) return false;
++  sdp_native::Routine_guard publisher_pin, key_pin;
++  if (publisher_pin.pin(thd, "sdp_hist", "publish", "__sdp_hist_internal",
++                        "localhost", dd::View::ST_INVOKER) ||
++      key_pin.pin(thd, "sdp_hist", "key_hash", "__sdp_hist_internal",
++                  "localhost", dd::View::ST_INVOKER, true)) {
++    if (!thd->is_error())
++      return failure(thd, "620087: HIST private journal routine metadata changed");
++    return true;
++  }
++  std::string payload{"["};
++  for (const auto &change : ctx->changes) { if (payload.size() > 1) payload += ','; payload += change; }
++  payload += ']';
++  const std::string actor = principal(thd->m_main_security_ctx);
++  std::string query = "CALL sdp_hist.publish(CONVERT(0x" + hex(actor.data(), actor.size()) +
++      " USING utf8mb4),CONVERT(0x" + hex(payload.data(), payload.size()) + " USING utf8mb4))";
++  bool error = false; unsigned int error_number = 0;
++  std::string error_message;
++  ctx->internal = true;
++  {
++    Open_tables_backup tables_backup;
++    Query_tables_list query_tables_backup;
++    Sub_statement_state substatement_backup;
++    thd->lex->reset_n_backup_query_tables_list(&query_tables_backup);
++    thd->reset_n_backup_open_tables_state(&tables_backup, 0);
++    thd->reset_sub_statement_state(&substatement_backup, SUB_STMT_FUNCTION);
++    Security_context internal_security(thd);
++    Security_context *caller_security = nullptr;
++    const LEX_CSTRING publisher{STRING_WITH_LEN("__sdp_hist_internal")};
++    const LEX_CSTRING local_host{STRING_WITH_LEN("localhost")};
++    error = internal_security.change_security_context(
++        thd, publisher, local_host, "sdp_hist", &caller_security, true);
++    if (error) {
++      error_number = thd->get_stmt_da()->mysql_errno();
++      error_message = thd->get_stmt_da()->message_text();
++      thd->clear_error();
++    } else if (internal_security.master_access("sdp_hist") != 0) {
++      error = true; error_number = 62048;
++      error_message = "620048: HIST private publisher must not have global grants";
++    } else {
++      Routine_context_guard standalone_routine(thd);
++      Ed_connection connection(thd);
++      LEX_STRING source{query.data(), query.size()};
++      error = connection.execute_direct(source);
++      if (error) {
++        error_number = connection.get_last_errno();
++        error_message = connection.get_last_error();
++      }
++    }
++    internal_security.restore_security_context(thd, caller_security);
++    close_thread_tables(thd);
++    thd->restore_sub_statement_state(&substatement_backup);
++    // The journal participates in the user transaction. Keep its transactional
++    // metadata locks until that transaction ends, including against admin DDL.
++    tables_backup.mdl_system_tables_svp = thd->mdl_context.mdl_savepoint();
++    thd->restore_backup_open_tables_state(&tables_backup);
++    thd->lex->restore_backup_query_tables_list(&query_tables_backup);
++  }
++  // An explicit COMMIT has no STMT transaction of its own. Merge the journal's
++  // statement work into SESSION before the enclosing real transaction commit.
++  if (!error && merge_statement) error = trans_commit_stmt(thd);
++  ctx->internal = false;
++  if (error) {
++    std::string message = "620006: HIST journal could not join the data transaction";
++    if (error_number) message += " (" + std::to_string(error_number) + ": " + error_message + ")";
++    failure(thd, message.c_str());
++  }
++  return error;
++}
++
++void sdp_hist_statement(THD *thd, bool committed) {
++  if (!opt_sdp_hist_sql) return;
++  Context *ctx = context(thd);
++  if (!ctx || ctx->internal) return;
++  if (committed) ctx->statement_start = ctx->changes.size();
++  else { ctx->changes.resize(ctx->statement_start); ctx->bytes = 0; for (const auto &c : ctx->changes) ctx->bytes += c.size(); }
++}
++void sdp_hist_clear(THD *thd) {
++  if (!opt_sdp_hist_sql) return;
++  std::lock_guard<std::mutex> guard(contexts_mutex);
++  auto found = contexts.find(thd);
++  if (found != contexts.end() && !found->second->internal) contexts.erase(found);
++}
++void sdp_hist_savepoint(THD *thd, const char *name, size_t length, int action) {
++  if (!opt_sdp_hist_sql) return;
++  Context *ctx = context(thd, true); if (ctx->internal) return;
++  std::string key(name, length);
++  auto found = std::find_if(ctx->savepoints.begin(), ctx->savepoints.end(),
++      [&key](const auto &p) {
++        return my_strnncoll(system_charset_info,
++            reinterpret_cast<const uchar *>(p.first.data()), p.first.size(),
++            reinterpret_cast<const uchar *>(key.data()), key.size()) == 0;
++      });
++  if (action == 0) {
++    if (found != ctx->savepoints.end()) ctx->savepoints.erase(found);
++    ctx->savepoints.emplace_back(key, ctx->changes.size());
++  } else if (found != ctx->savepoints.end()) {
++    if (action == 1) {
++      ctx->changes.resize(found->second); ctx->statement_start = ctx->changes.size();
++      ctx->bytes = 0; for (const auto &change : ctx->changes) ctx->bytes += change.size();
++      ctx->savepoints.erase(found + 1, ctx->savepoints.end());
++    } else ctx->savepoints.erase(found);
++  }
++}
+diff --git a/sql/sdp_hist.h b/sql/sdp_hist.h
+new file mode 100644
+--- /dev/null
++++ b/sql/sdp_hist.h
+@@ -0,0 +1,20 @@
++// StarDataParadise HIST native transaction capture. GPL-2.0-only.
++#ifndef SQL_SDP_HIST_H
++#define SQL_SDP_HIST_H
++#include <cstddef>
++extern bool opt_sdp_hist_sql;
++extern bool opt_sdp_hist_local_binlog;
++extern char *opt_sdp_hist_schemas;
++
++class THD;
++struct TABLE;
++bool sdp_hist_validate(THD *, TABLE *);
++void sdp_hist_prepare_read(THD *, TABLE *);
++bool sdp_hist_reject_bulk(THD *, TABLE *, bool truncate);
++bool sdp_hist_check_statement(THD *);
++bool sdp_hist_capture(THD *, TABLE *, const unsigned char *, const unsigned char *);
++bool sdp_hist_publish(THD *, bool merge_statement);
++void sdp_hist_statement(THD *, bool committed);
++void sdp_hist_clear(THD *);
++void sdp_hist_savepoint(THD *, const char *, size_t, int action);
++#endif
+diff --git a/sql/sdp_hist_call.h b/sql/sdp_hist_call.h
+new file mode 100644
+--- /dev/null
++++ b/sql/sdp_hist_call.h
+@@ -0,0 +1,61 @@
++// Native HIST argument evaluation must not commit a mutating CALL argument.
++#ifndef SDP_HIST_CALL_H
++#define SDP_HIST_CALL_H
++#include <algorithm>
++#include <cctype>
++#include <string>
++#include "my_sys.h"
++#include "sql/item_func.h"
++#include "sql/parse_tree_nodes.h"
++#include "sql/sql_call.h"
++#include "sql/sdp_hist.h"
++
++namespace sdp_hist_argument {
++inline bool unsafe(Item *item) {
++  if(item->type()==Item::SUBQUERY_ITEM||item->type()==Item::SUM_FUNC_ITEM) return true;
++  if(item->type()!=Item::FUNC_ITEM) return false;
++  const auto *function=static_cast<Item_func *>(item);
++  const auto type=function->functype();
++  if(type==Item_func::FUNC_SP||type==Item_func::UDF_FUNC||
++     type==Item_func::SUSERVAR_FUNC||type==Item_func::DD_INTERNAL_FUNC) return true;
++  if(type!=Item_func::UNKNOWN_FUNC) return false;
++  std::string name=function->func_name();
++  std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return std::tolower(c);});
++  // Native builtin AST purity registry. This never inspects SQL source text.
++  const char *safe[]={"concat","concat_ws","repeat","lower","upper","coalesce","ifnull","nullif","if",
++    "length","char_length","octet_length","substring","substr","left","right","trim","ltrim","rtrim",
++    "replace","reverse","lpad","rpad","round","truncate","ceil","ceiling","floor","mod","pow","power",
++    "sqrt","abs","sign","hex","unhex","md5","sha","sha1","sha2","ascii","char","date_format",
++    "str_to_date","year","month","day","dayofmonth","hour","minute","second","timestampdiff","date_add",
++    "date_sub","convert","cast_as_json","json_extract","json_unquote","json_object","json_array",
++    "json_length","json_type","json_valid","json_merge_patch","json_merge_preserve","json_set","json_remove",
++    "database","current_user","user","stardataparadise_actor","stardataparadise_capabilities",
++    "stardataparadise_hist_session_id","stardataparadise_hist_branch","uuid","uuid_to_bin","bin_to_uuid"};
++  return std::none_of(std::begin(safe),std::end(safe),[&](const char *candidate){return name==candidate;});
++}
++}
++class PT_sdp_hist_call final : public Parse_tree_root {
++  PT_call *m_call;
++  PT_item_list *m_arguments;
++  const char *m_operation;
++ public:
++  PT_sdp_hist_call(const POS &pos, PT_call *call, PT_item_list *arguments,
++                   const char *operation)
++      : Parse_tree_root(pos), m_call(call), m_arguments(arguments),
++        m_operation(operation) {}
++  Sql_cmd *make_cmd(THD *thd) override {
++    Sql_cmd *command=m_call->make_cmd(thd);
++    if(!command) return nullptr;
++    for(Item *argument:m_arguments->value) {
++      auto reject=[](Item *item){return sdp_hist_argument::unsafe(item);};
++      if(argument->walk(&Item::walk_helper_thunk<decltype(reject)>,
++          enum_walk::PREFIX|enum_walk::SUBQUERY,reinterpret_cast<uchar *>(&reject))) {
++        my_printf_error(62084,"620084: HIST arguments require supported readonly scalar expressions",MYF(0));
++        return nullptr;
++      }
++    }
++    static_cast<Sql_cmd_call *>(command)->sdp_enable_hist(m_operation);
++    return command;
++  }
++};
++#endif
+diff --git a/sql/sdp_hist_rpc.h b/sql/sdp_hist_rpc.h
+new file mode 100644
+--- /dev/null
++++ b/sql/sdp_hist_rpc.h
+@@ -0,0 +1,39 @@
++// Native HIST SQL is bound to the installed product routines for each execution.
++#ifndef SQL_SDP_HIST_RPC_H
++#define SQL_SDP_HIST_RPC_H
++#include <memory>
++#include <string_view>
++#include <vector>
++#include "my_sys.h"
++#include "sql/sdp_routine_guard.h"
++
++class Sdp_hist_rpc_guard final {
++  std::vector<std::unique_ptr<sdp_native::Routine_guard>> m_pins;
++
++  bool routine(THD *thd, const char *name, bool function = false) {
++    auto guard = std::make_unique<sdp_native::Routine_guard>();
++    if (guard->pin(thd, "sdp_hist", name, "__sdp_hist_internal", "localhost",
++                   dd::View::ST_INVOKER, function)) {
++      if (!thd->is_error())
++        my_printf_error(62087, "620087: HIST native command routine metadata changed", MYF(0));
++      return true;
++    }
++    m_pins.push_back(std::move(guard));
++    return false;
++  }
++
++ public:
++  bool pin(THD *thd, const char *operation) {
++    if (!operation) return false;
++    if (routine(thd, "command")) return true;
++    const std::string_view kind(operation);
++    if (kind != "apply" && kind != "revert_preview" && kind != "restore_preview") return false;
++    if (routine(thd, kind == "apply" ? "apply_plan" : "preview") ||
++        routine(thd, "check_source")) return true;
++    for (const char *name : {"ident_sql", "value_sql", "image_predicate",
++                             "source_fingerprint", "step_sql", "key_hash"})
++      if (routine(thd, name, true)) return true;
++    return false;
++  }
++};
++#endif
+diff --git a/sql/table.cc b/sql/table.cc
+--- a/sql/table.cc
++++ b/sql/table.cc
+@@ -23,6 +23,7 @@
+    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
+ 
+ #include "sql/table.h"
++#include "sql/sdp_hist.h"
+ 
+ #include "my_config.h"
+ 
+@@ -5681,6 +5682,7 @@
+ */
+ 
+ void TABLE::mark_columns_needed_for_delete(THD *thd) {
++  sdp_hist_prepare_read(thd, this);
+   mark_columns_per_binlog_row_image(thd);
+ 
+   if (triggers && triggers->mark_fields(TRG_EVENT_DELETE)) return;
+@@ -5758,6 +5760,7 @@
+ */
+ 
+ void TABLE::mark_columns_needed_for_update(THD *thd, bool mark_binlog_columns) {
++  sdp_hist_prepare_read(thd, this);
+   DBUG_TRACE;
+   if (mark_binlog_columns) mark_columns_per_binlog_row_image(thd);
+   if (file->ha_table_flags() & HA_REQUIRES_KEY_COLUMNS_FOR_DELETE) {
+diff --git a/sql/transaction.cc b/sql/transaction.cc
+--- a/sql/transaction.cc
++++ b/sql/transaction.cc
+@@ -22,6 +22,7 @@
+    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
+ 
+ #include "sql/transaction.h"
++#include "sql/sdp_hist.h"
+ 
+ #include <stddef.h>
+ 
+@@ -241,6 +242,12 @@
+ 
+   if (trans_check_state(thd)) return true;
+ 
++  if (sdp_hist_publish(thd, true)) {
++    trans_rollback_stmt(thd);
++    trans_rollback(thd);
++    return true;
++  }
++
+   thd->server_status &=
+       ~(SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY);
+   DBUG_PRINT("info", ("clearing SERVER_STATUS_IN_TRANS"));
+@@ -296,6 +303,7 @@
+ 
+   thd->m_transactional_ddl.post_ddl();
+ 
++  sdp_hist_clear(thd);
+   return res;
+ }
+ 
+@@ -328,6 +336,12 @@
+   assert(thd->get_transaction()->is_empty(Transaction_ctx::STMT) &&
+          !thd->in_sub_stmt &&
+          !thd->get_transaction()->xid_state()->check_in_xa(false));
++
++  if (sdp_hist_publish(thd, true)) {
++    trans_rollback_stmt(thd);
++    trans_rollback_implicit(thd);
++    return true;
++  }
+ 
+   if (thd->in_multi_stmt_transaction_mode() ||
+       (thd->variables.option_bits & OPTION_TABLE_LOCK)) {
+@@ -380,6 +394,7 @@
+   }
+ 
+   thd->locked_tables_list.adjust_renamed_tablespace_mdls(&thd->mdl_context);
++  sdp_hist_clear(thd);
+   return res;
+ }
+ 
+@@ -429,6 +444,7 @@
+ 
+   thd->m_transactional_ddl.post_ddl();
+ 
++  sdp_hist_clear(thd);
+   return res;
+ }
+ 
+@@ -486,6 +502,7 @@
+ 
+   thd->locked_tables_list.discard_renamed_tablespace_mdls();
+ 
++  sdp_hist_clear(thd);
+   return res;
+ }
+ 
+@@ -527,6 +544,12 @@
+   */
+   assert(!thd->is_attachable_ro_transaction_active());
+ 
++  const bool hist_real_commit = !thd->in_multi_stmt_transaction_mode();
++  if (hist_real_commit && sdp_hist_publish(thd, false)) {
++    trans_rollback_stmt(thd);
++    sdp_hist_clear(thd);
++    return true;
++  }
+   thd->get_transaction()->merge_unsafe_rollback_flags();
+ 
+   if (thd->get_transaction()->is_active(Transaction_ctx::STMT)) {
+@@ -545,6 +568,8 @@
+ 
+   thd->get_transaction()->reset(Transaction_ctx::STMT);
+ 
++  if (hist_real_commit) sdp_hist_clear(thd);
++  else sdp_hist_statement(thd, !res);
+   return res;
+ }
+ 
+@@ -620,6 +645,8 @@
+ 
+   thd->get_transaction()->reset(Transaction_ctx::STMT);
+ 
++  sdp_hist_statement(thd, false);
++  if (!thd->in_multi_stmt_transaction_mode()) sdp_hist_clear(thd);
+   return false;
+ }
+ 
+@@ -722,7 +749,13 @@
+     we'll lose a little bit of memory in transaction mem_root, but it'll
+     be free'd when transaction ends anyway
+   */
+-  if (ha_savepoint(thd, newsv)) return true;
++  // Storage-engine callbacks can log the identifier through LEX. Native callers
++  // such as COMMIT ASYNC supply a name without parsing a SAVEPOINT statement.
++  const LEX_STRING command_ident = thd->lex->ident;
++  thd->lex->ident = name;
++  const bool savepoint_failed = ha_savepoint(thd, newsv) != 0;
++  thd->lex->ident = command_ident;
++  if (savepoint_failed) return true;
+ 
+   newsv->prev = thd->get_transaction()->m_savepoints;
+   thd->get_transaction()->m_savepoints = newsv;
+@@ -743,6 +776,7 @@
+         name.str);
+   }
+ 
++  sdp_hist_savepoint(thd, name.str, name.length, 0);
+   return false;
+ }
+ 
+@@ -776,7 +810,11 @@
+   if (thd->get_transaction()->xid_state()->check_has_uncommitted_xa())
+     return true;
+ 
+-  if (ha_rollback_to_savepoint(thd, sv))
++  const LEX_STRING command_ident = thd->lex->ident;
++  thd->lex->ident = name;
++  const bool rollback_failed = ha_rollback_to_savepoint(thd, sv) != 0;
++  thd->lex->ident = command_ident;
++  if (rollback_failed)
+     res = true;
+   else if (thd->get_transaction()->cannot_safely_rollback(
+                Transaction_ctx::SESSION) &&
+@@ -814,6 +852,7 @@
+         ->rollback_to_savepoint(name.str);
+   }
+ 
++  if (!res) sdp_hist_savepoint(thd, name.str, name.length, 1);
+   return res;
+ }
+ 
+@@ -853,5 +892,6 @@
+         name.str);
+   }
+ 
++  if (!res) sdp_hist_savepoint(thd, name.str, name.length, 2);
+   return res;
+ }
